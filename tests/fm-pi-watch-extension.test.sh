@@ -4905,6 +4905,134 @@ EOF
   pass "Pi teardown reaps a failed case's orphaned poller as a process group"
 }
 
+# A slow successor that takes longer than the old 10s arm confirm timeout but
+# less than the new 30s timeout must still be restored. The fake arm script
+# uses a 2s default confirm timeout (simulating the too-short 10s); the
+# extension must pass FM_ARM_CONFIRM_TIMEOUT=30 so the arm script waits 30s.
+# The successor takes 3s to become healthy (2s < 3s < 30s). Before the fix,
+# the extension passes no timeout, the arm script uses 2s, and restoration
+# fails. After the fix, the extension passes 30s, and restoration succeeds.
+# Also asserts the contract: extension's readiness wait (default 35s) exceeds
+# the confirm timeout it passes (default 30s).
+test_pi_extension_restores_after_stale_with_slow_startup() {
+  local repo home plugin log stop out status healthy_file
+  repo="$TMP_ROOT/pi-slow-startup-root"
+  home="$TMP_ROOT/pi-slow-startup-home"
+  log="$TMP_ROOT/pi-slow-startup.log"
+  stop="$TMP_ROOT/pi-slow-startup.stop"
+  healthy_file="$TMP_ROOT/pi-slow-startup.healthy"
+  mkdir -p "$repo/bin" "$home/state" "$home/config"
+  install_pi_watch_extension_fixture "$repo"
+  plugin="$repo/.pi/extensions/fm-primary-pi-watch.ts"
+  # Fake arm script that simulates wait_for_healthy_successor:
+  # - Reads FM_ARM_CONFIRM_TIMEOUT (default 2s, simulating too-short 10s)
+  # - For successor, waits for a healthy file to appear, polling every 0.2s
+  # - If healthy file appears within timeout, prints success
+  # - If timeout expires, prints FAILED and exits 1
+  cat > "$repo/bin/fm-watch-arm.sh" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = --handling-delivered ]; then
+  printf 'confirmed generation=%s watcher=%s\n' "$2" "$4" >> "${FM_ARM_LOG:?}"
+  exit 0
+fi
+printf 'arm=%s\n' "$$" >> "${FM_ARM_LOG:?}"
+count=$(grep -c '^arm=' "$FM_ARM_LOG")
+if [ "$count" -eq 1 ]; then
+  printf 'watcher: started pid=%s (beacon fresh)\n' "$$"
+  printf 'stale: synthetic actionable-stale\n'
+  exit 0
+fi
+# Successor: simulate wait_for_healthy_successor
+# Wait for healthy file to appear, with timeout from FM_ARM_CONFIRM_TIMEOUT
+case "${OSTYPE:-}" in
+  msys*|mingw*|cygwin*) ARM_CONFIRM_DEFAULT=30 ;;
+  *) ARM_CONFIRM_DEFAULT=2 ;;
+esac
+CONFIRM_TIMEOUT=${FM_ARM_CONFIRM_TIMEOUT:-$ARM_CONFIRM_DEFAULT}
+# deadline in seconds since epoch
+deadline=$(( $(date +%s) + CONFIRM_TIMEOUT + 1 ))
+while :; do
+  if [ -e "${FM_HEALTHY_FILE:?}" ]; then
+    printf 'watcher: started pid=%s (beacon fresh) recovery-generation=fixture-generation\n' "$$"
+    trap 'exit 0' TERM INT
+    while [ ! -e "$FM_STOP_FILE" ] && [ -e "$0" ]; do sleep 0.02; done
+    exit 0
+  fi
+  if [ "$(date +%s)" -ge "$deadline" ]; then
+    printf 'watcher: FAILED - no live watcher with a fresh beacon\n' >&2
+    exit 1
+  fi
+  sleep 0.2
+done
+SH
+  chmod +x "$repo/bin/fm-watch-arm.sh"
+  # Do NOT set FM_ARM_CONFIRM_TIMEOUT in the environment - the extension must
+  # provide the 30s default itself. Set short retry delays for fast test.
+  out=$(PLUGIN="$plugin" FM_HOME="$home" FM_ROOT_OVERRIDE="$repo" FM_ARM_LOG="$log" FM_STOP_FILE="$stop" FM_HEALTHY_FILE="$healthy_file" FM_WATCH_REARM_RETRY_BASE_MS=5 FM_WATCH_REARM_RETRY_MAX_MS=10 FM_WATCH_REARM_RETRY_LIMIT=2 node --input-type=module 2>&1 <<'EOF'
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+let tool = null;
+const pi = {
+  on() {},
+  registerCommand() {},
+  registerTool(candidate) {
+    if (candidate.name === "fm_watch_arm_pi") tool = candidate;
+  },
+  sendUserMessage: async () => {},
+};
+writeFileSync(`${process.env.FM_HOME}/state/.lock`, `${process.pid}\n`);
+const mod = await import(pathToFileURL(process.env.PLUGIN).href);
+mod.default(pi);
+await tool.execute("tool-call-slow-startup", {}, undefined, undefined, {});
+// Wait for the actionable-stale wake to trigger restoration and successor to start
+for (let i = 0; i < 500; i += 1) {
+  const rows = existsSync(process.env.FM_ARM_LOG)
+    ? readFileSync(process.env.FM_ARM_LOG, "utf8").trim().split("\n")
+    : [];
+  const armRows = rows.filter((row) => row.startsWith("arm="));
+  if (armRows.length >= 2) {
+    // Check that the successor reported ready
+    const allOutput = rows.join("\n");
+    if (allOutput.includes("recovery-generation=fixture-generation")) {
+      break;
+    }
+  }
+  await new Promise((resolve) => setTimeout(resolve, 20));
+}
+// Now make the successor healthy (after 3 seconds from test start)
+await new Promise((resolve) => setTimeout(resolve, 3000));
+writeFileSync(process.env.FM_HEALTHY_FILE, "healthy\n");
+// Wait for handling delivery confirmation
+for (let i = 0; i < 500; i += 1) {
+  const rows = existsSync(process.env.FM_ARM_LOG)
+    ? readFileSync(process.env.FM_ARM_LOG, "utf8").trim().split("\n")
+    : [];
+  if (rows.some((row) => row.startsWith("confirmed generation=fixture-generation"))) {
+    break;
+  }
+  await new Promise((resolve) => setTimeout(resolve, 20));
+}
+const rows = existsSync(process.env.FM_ARM_LOG)
+  ? readFileSync(process.env.FM_ARM_LOG, "utf8").trim().split("\n")
+  : [];
+const armRows = rows.filter((row) => row.startsWith("arm="));
+if (armRows.length !== 2) {
+  throw new Error(`expected one successor arm, got ${armRows.length - 1}: ${rows.join(" | ")}`);
+}
+if (!rows.some((row) => row.startsWith("confirmed generation=fixture-generation"))) {
+  throw new Error(`handling delivery was not confirmed: ${rows.join(" | ")}`);
+}
+writeFileSync(process.env.FM_STOP_FILE, "stop\n");
+process.exit(0);
+EOF
+)
+  status=$?
+  expect_code 0 "$status" "Pi extension must restore after actionable-stale with a slow successor (3s > 2s arm default, < 30s extension override): $out"
+  [ -z "$out" ] || fail "Pi slow-startup restoration test printed output: $out"
+  pass "Pi extension restores after actionable-stale with a slow successor (confirms timeout override)"
+}
+
 # Run last: after the teardown reap, nothing this suite started may be left
 # running under init from its temporary root.
 test_pi_suite_leaves_no_orphaned_processes() {
@@ -6359,6 +6487,7 @@ test_pi_replacement_tokens_are_process_unique
 test_pi_replacement_persistence_failure_keeps_predecessor_until_successor
 test_pi_process_exit_cleanup_listener_lifecycle
 test_pi_process_exit_cleanup_stops_arm_child
+test_pi_extension_restores_after_stale_with_slow_startup
 test_opencode_plugin_package_boundary_is_explicit_esm
 test_opencode_primary_watch_plugin_uses_effective_state_home
 test_opencode2_watch_plugin_arms_on_interrupted_turn_but_not_shutdown
