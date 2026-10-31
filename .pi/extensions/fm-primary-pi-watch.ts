@@ -175,12 +175,18 @@ const extensionVersion = `sha256:${createHash("sha256").update(readFileSync(exte
 const retryBaseMs = positiveInteger("FM_WATCH_REARM_RETRY_BASE_MS", 250);
 const retryMaxMs = positiveInteger("FM_WATCH_REARM_RETRY_MAX_MS", 4000);
 const retryLimit = positiveInteger("FM_WATCH_REARM_RETRY_LIMIT", 5);
-// 35s on Windows so the budget stays above arm's MSYS confirm default (30s in
-// bin/fm-watch-arm.sh): a slow but successful Git Bash cold start must not be
-// SIGTERMed mid-confirmation. Conditioned on win32 so other platforms keep 12s.
+// Arm confirmation timeout: default 30s (matching MSYS/Windows default in
+// bin/fm-watch-arm.sh) so a loaded single-core host has enough time for the
+// successor to acquire the lock and publish its first beacon. Overridable by
+// FM_ARM_CONFIRM_TIMEOUT.
+const armConfirmTimeoutSec = positiveInteger("FM_ARM_CONFIRM_TIMEOUT", 30);
+// Readiness wait must exceed the confirmation window so the extension never
+// retires an arm child that is still inside the arm script's verification
+// window. Default is confirm timeout + 5s margin. Overridable by
+// FM_PI_ARM_READY_TIMEOUT_MS.
 const armReadyTimeoutMs = positiveInteger(
   "FM_PI_ARM_READY_TIMEOUT_MS",
-  process.platform === "win32" ? 35000 : 12000,
+  (armConfirmTimeoutSec + 5) * 1000,
 );
 const armRetireTimeoutMs = positiveInteger("FM_WATCH_ARM_RETIRE_TIMEOUT_MS", 1000);
 const repairOnlyHint = "call fm_watch_arm_pi again only after a later notification says the cycle is missing, failed, or unhealthy";
@@ -1195,6 +1201,7 @@ export default function (pi: ExtensionAPI) {
       FM_CONFIG_OVERRIDE: config,
       FM_WATCH_ARM_SCRIPT: armScript,
       FM_WATCH_PREDECESSOR_ARM_PID: predecessorArmPid,
+      FM_ARM_CONFIRM_TIMEOUT: String(armConfirmTimeoutSec),
     };
     const armChild = spawn("bash", ["-lc", "config_dir=\"${FM_CONFIG_OVERRIDE:-$FM_HOME/config}\"; [ -f \"$config_dir/x-mode.env\" ] && . \"$config_dir/x-mode.env\"; exec \"$FM_WATCH_ARM_SCRIPT\" --restart"], {
       cwd: fmRoot,
