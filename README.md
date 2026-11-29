@@ -85,7 +85,7 @@ Antigravity CLI (`agy`) is verified as a primary too, using a tracked project-lo
 
 ```sh
 gh auth login
-git clone https://github.com/kunchenguid/firstmate
+git clone https://github.com/Kunai672/firstmate
 cd firstmate
 ```
 
