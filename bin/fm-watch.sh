@@ -127,6 +127,11 @@
 #                          opt-in config/open-decision-reminders record-age
 #                          backstop, independent of pane and branch state;
 #                          open_decision_reminder_tick owns its bounded repeats
+#   check: captain hold <task> recheck due <YYYY-MM-DD>
+#                          opt-in config/open-decision-reminders: a captain
+#                          hold's --until date has arrived; fires once per task
+#                          and date, kept across watcher restarts, and never for
+#                          an undated or Done hold (captain_hold_due_tick)
 #   check: process-event result captured: <keys>
 #                          a durably captured process-to-event result is queued
 #                          and has not been surfaced yet; reported once per
@@ -166,6 +171,15 @@
 #                          running a check or removing poll artifacts
 #   heartbeat              fleet-scan backstop found an unsurfaced captain-relevant
 #                          status, unless afk is active
+#   check: ask-user gate parked: task=<id> run=<run> step=<step>
+#                          only where config/parked-gate-wake arms it: a live
+#                          ship task's no-mistakes run is parked at a gate owed
+#                          a human and the task has no decision record for that
+#                          run's gate; read from the run's own state each cycle
+#                          whatever the worker last declared, and queued/reported
+#                          at least once per run, step and findings checksum;
+#                          a crash during marker commit may repeat one notice
+#                          (parked_gate_tick)
 #   check: inactive-outcome bounded poll-loop reconciliation found a suspicious
 #                          inactive terminal outcome that still lacks its durable
 #                          upstream receipt
@@ -646,6 +660,7 @@ inbox_steer_busy() {  # <window> <backend> <task> <tail40>
 # being healthy, while an unacknowledged instruction can still be a stuck steer.
 inbox_steer_check() {  # <window> <task>
   local w=$1 task=$2 action verb rec count tail40 reason='' ring_rc backend agent_state
+  local busy_record busy_since busy_age
   action=$(fm_task_inbox_due_action "$STATE" "$task") || return 0
   verb=${action%% *}
   [ "$verb" != quiet ] || return 0
@@ -676,13 +691,21 @@ inbox_steer_check() {  # <window> <task>
   tail40=$WATCHER_CAPTURE
   if inbox_steer_busy "$w" "$backend" "$task" "$tail40"; then
     [ "$verb" != retry ] || return 0
-    if ! count=$(fm_task_inbox_record_busy "$STATE" "$task" "$rec"); then
+    if ! busy_record=$(fm_task_inbox_record_busy "$STATE" "$task" "$rec"); then
       [ -f "$rec" ] || return 0
       reason="stale: $w (steering-inbox busy bookkeeping unwritable: ${rec%/*}/.busy-state cannot be written while $rec stays unhandled; inspect the inbox directory)"
-    elif [ "$count" -ge "$(fm_task_inbox_busy_max)" ]; then
-      reason="stale: $w (unread firstmate instruction: stuck-busy after $count consecutive busy-deferred due doorbells; $rec stays unhandled and no doorbell was typed; inspect the worker)"
     else
-      return 0
+      read -r count busy_since <<< "$busy_record"
+      [ "$count" -gt 0 ] || return 0
+      if [ -f "$CONFIG/task-inbox-busy-bound" ]; then
+        busy_age=$(( $(date +%s) - busy_since ))
+        if [ "$busy_age" -lt "$BUSY_TURN_MAX_SECS" ]; then return 0; fi
+        reason="stale: $w (unread firstmate instruction: stuck-busy after ${busy_age}s and $count consecutive busy-deferred due doorbells; $rec stays unhandled and no doorbell was typed; inspect the worker)"
+      elif [ "$count" -ge "$(fm_task_inbox_busy_max)" ]; then
+        reason="stale: $w (unread firstmate instruction: stuck-busy after $count consecutive busy-deferred due doorbells; $rec stays unhandled and no doorbell was typed; inspect the worker)"
+      else
+        return 0
+      fi
     fi
     verb=escalate
   elif [ "$verb" != retry ] && ! fm_task_inbox_clear_busy "$STATE" "$task"; then
@@ -1760,6 +1783,94 @@ wedge_wait_evidence() {  # <task> -> one wait_record on stdout
   return 1
 }
 
+# Opt-in notice for a no-mistakes gate owed a human that nobody was told about,
+# armed only by config/parked-gate-wake; absent the flag this costs one file test
+# and reads nothing. A worker whose run parks at an ask-user gate can end its turn
+# without appending needs-decision, or behind an earlier `paused:` line that
+# defers the wedge ladder, so without this the supervisor learns of the gate only
+# from elapsed idle time. The run's own state is the authority instead: for each
+# live ship task, crew_parked_human_gate reads the crew's current state (the
+# run-step source, never the pane or the status tail), and a gate owed a HUMAN
+# queues ONE check wake naming the task, run and step, whatever the worker last
+# declared and on no timer.
+# A gate the task already has a record for is skipped before any marker is
+# written: an exact `nm-<run>-<step>` key in any state (the worker escalated it,
+# or `fm-send --resolve-key` closed it at answer time), or an open needs-decision
+# for any step of THIS run, the same run-scoped test wedge_wait_evidence uses,
+# because the key's step is the worker's own spelling.
+# At least once per gate: the marker holds run|step|findings-checksum, so the
+# same gate on the next cycle stays quiet while a new run, step or findings table
+# wakes again. A crash during marker commit may repeat one notice.
+# Every way the read can come back empty (no run, a running step, a gate owed the
+# crewmate's own answer, a verdict naming no step or checksum) wakes nothing.
+# It complements config/wedge-defer-parked-gate rather than overlapping it: that
+# flag only changes how the ladder treats a gate firstmate WAS told about (an open
+# decision for the run), which is exactly the case this tick skips.
+parked_gate_tick() {
+  local meta task gate run step checksum marker marker_tmp reason key notify_key queued status statusf
+  local deadline remaining count start offset index
+  local -a ships=()
+  [ -e "$CONFIG/parked-gate-wake" ] || return 0
+  deadline=$((SECONDS + 5))
+  for meta in "$STATE"/*.meta; do
+    [ -e "$meta" ] || continue
+    [ "$(fm_meta_get "$meta" kind)" = ship ] || continue
+    ships+=("$meta")
+  done
+  count=${#ships[@]}
+  [ "$count" -gt 0 ] || return 0
+  start=$((${PARKED_GATE_NEXT:-$RANDOM} % count))
+  for ((offset=0; offset<count; offset++)); do
+    remaining=$((deadline - SECONDS))
+    [ "$remaining" -gt 0 ] || break
+    index=$(((start + offset) % count))
+    PARKED_GATE_NEXT=$(((index + 1) % count))
+    meta=${ships[$index]}
+    task=${meta##*/}
+    task=${task%.meta}
+    if ! gate=$(crew_parked_human_gate "$task" "$remaining"); then
+      if [ "$remaining" -lt 5 ] && [ "$SECONDS" -ge "$deadline" ]; then
+        PARKED_GATE_NEXT=$index
+      fi
+      continue
+    fi
+    IFS=$'\t' read -r run step checksum <<EOF
+$gate
+EOF
+    key="nm-$run-$step"
+    statusf="$STATE/$task.status"
+    if [ -e "$statusf" ] || [ -L "$statusf" ]; then
+      [ -f "$statusf" ] && [ -r "$statusf" ] && [ ! -L "$statusf" ] || continue
+    fi
+    [ -z "$(status_key_closing_verb "$statusf" "$key")" ] || continue
+    ! status_has_open_needs_decision "$statusf" "$run" || continue
+    marker="$STATE/.parked-gate-wake-$task"
+    [ "$(cat "$marker" 2>/dev/null || true)" = "$run|$step|$checksum" ] && continue
+    reason="check: ask-user gate parked: task=$task run=$run step=$step"
+    notify_key="parked-gate-$task-$run-$step-$checksum"
+    fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK" || continue
+    status=0
+    queued=$(fm_wake_queued_keys_locked check)
+    if ! printf '%s\n' "$queued" | grep -Fx -- "$notify_key" >/dev/null 2>&1; then
+      fm_wake_append_locked check "$notify_key" "$reason" || status=$?
+    fi
+    if [ "$status" -eq 0 ]; then
+      marker_tmp="$marker.tmp.${BASHPID:-$$}"
+      if printf '%s\n' "$run|$step|$checksum" > "$marker_tmp" \
+        && mv -f -- "$marker_tmp" "$marker"; then
+        :
+      else
+        rm -f -- "$marker_tmp"
+        status=1
+      fi
+    fi
+    fm_lock_release "$FM_WAKE_QUEUE_LOCK" || [ "$status" -ne 0 ] || status=1
+    [ "$status" -eq 0 ] || continue
+    triage_log "parked human-owed gate with no decision record: $reason"
+    wake "$reason"
+  done
+}
+
 # Defer ONE wedge escalation for a pane whose wait record explains the quiet
 # (wedge_wait_evidence above). Deliberately the same shape as
 # wedge_defer_writing: a DEFERRAL, not a cancellation, so the idle timer restarts
@@ -2571,8 +2682,9 @@ handle_paused_stale() {  # <window> <task> <hash>
   min_age=$PAUSE_RESURFACE_SECS
   declaration="declared:$(fm_wake_signal_sig "$statusf" || true)"
   # A lane parked on review stopped its agent on purpose; bin/fm-park.sh's tick
-  # watches its PR and owns every wake for it.
-  if [ -f "$STATE/$task.review-park" ]; then
+  # watches its PR and owns every wake for it. A pending record has not
+  # confirmed that stop, so the declared wait below still applies to it.
+  if [ -f "$STATE/$task.review-park" ] && [ "$(fm_meta_get "$STATE/$task.review-park" pending)" != 1 ]; then
     triage_log "absorbed stale (parked on review, watched by fm-park.sh tick): $win"
     return 0
   fi
@@ -3041,6 +3153,70 @@ EOF
   fi
   tmp=$(mktemp "$STATE/.open-decision-reminders.XXXXXX") || return 1
   if ! printf '%s' "$rows" > "$tmp" || ! mv -f "$tmp" "$ledger"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+}
+
+# Opt-in wake for a main-home captain hold whose `hold --until` date has
+# arrived (bin/fm-captain-hold.sh). The date is read from the backlog's
+# structured hold_until field only, never from note text, and counts from 00:00
+# UTC like the relayed-key re-arm above. A hold past its date is no longer held
+# to tasks-axi, so the read lists every row and keeps captain-kind rows with a
+# well-formed date on or before today. Each (task, date) fires once;
+# STATE/.captain-hold-due keeps those pairs across watcher restarts and drops a
+# pair once its row no longer qualifies, so a hold re-dated or answered starts
+# clean. An undated hold never fires, and an unreadable backlog changes
+# nothing. The backlog is read at most every CAPTAIN_HOLD_DUE_READ_SECS, failed
+# attempts included, and one read is bounded by CAPTAIN_HOLD_DUE_READ_TIMEOUT_SECS.
+CAPTAIN_HOLD_DUE_READ_SECS=300
+CAPTAIN_HOLD_DUE_READ_TIMEOUT_SECS=${CAPTAIN_HOLD_DUE_READ_TIMEOUT_SECS:-20}
+CAPTAIN_HOLD_DUE_REMINDER=
+
+captain_hold_due_tick() {  # [now-epoch], for deterministic clock callers
+  local now=${1:-} ledger checked last today out id until old='' kept='' due='' tmp
+  CAPTAIN_HOLD_DUE_REMINDER=
+  [ -e "$CONFIG/open-decision-reminders" ] || return 0
+  [ -n "$now" ] || fm_epoch_seconds_to now
+  checked="$STATE/.captain-hold-due-checked"
+  last=$(cat "$checked" 2>/dev/null || true)
+  case "$last" in ''|*[!0-9]*) last=0 ;; esac
+  [ "${#last}" -le 12 ] || last=0
+  if [ "$last" -ne 0 ] && [ "$now" -ge "$last" ] && [ "$((now - last))" -lt "$CAPTAIN_HOLD_DUE_READ_SECS" ]; then
+    return 0
+  fi
+  today=$(date -u -d "@$now" +%Y-%m-%d 2>/dev/null || date -u -r "$now" +%Y-%m-%d 2>/dev/null) || return 0
+  ledger="$STATE/.captain-hold-due"
+  if [ -e "$ledger" ] || [ -L "$ledger" ]; then
+    [ -f "$ledger" ] && [ -r "$ledger" ] && [ ! -L "$ledger" ] || return 1
+    old=$(cat "$ledger") || return 1
+  fi
+  printf '%s\n' "$now" > "$checked" || return 1
+  out=$(fm_run_timed "$CAPTAIN_HOLD_DUE_READ_TIMEOUT_SECS" env FM_HOME="$FM_HOME" \
+    "$SCRIPT_DIR/fm-tasks-axi.sh" list --fields hold_kind,hold_until,held 2>/dev/null) || return 0
+  while IFS=$'\t' read -r id until; do
+    [ -n "$id" ] || continue
+    kept="$kept$id"$'\t'"$until"$'\n'
+    case $'\n'"$old"$'\n' in *$'\n'"$id"$'\t'"$until"$'\n'*) continue ;; esac
+    due="$due$id"$'\t'"$until"$'\n'
+  done <<EOF
+$(printf '%s\n' "$out" | awk -F, -v today="$today" '
+  /^  [A-Za-z0-9._-]+,/ {
+    id = $1; sub(/^ +/, "", id)
+    kind = $(NF - 2); until = $(NF - 1)
+    if ($2 != "done" && kind == "captain" && until ~ /^[0-9][0-9][0-9][0-9]-[01][0-9]-[0-3][0-9]$/ && until <= today)
+      printf "%s\t%s\n", id, until
+  }')
+EOF
+  while IFS=$'\t' read -r id until; do
+    [ -n "$id" ] || continue
+    CAPTAIN_HOLD_DUE_REMINDER="check: captain hold $id recheck due $until"
+    fm_wake_append check "captain-hold-due:$id:$until" "$CAPTAIN_HOLD_DUE_REMINDER" || return 1
+  done <<EOF
+$due
+EOF
+  tmp=$(mktemp "$STATE/.captain-hold-due.XXXXXX") || return 1
+  if ! printf '%s' "$kept" > "$tmp" || ! mv -f "$tmp" "$ledger"; then
     rm -f -- "$tmp"
     return 1
   fi
@@ -3909,6 +4085,8 @@ watcher_cleanup() {
   fm_capture_output_cleanup
   fm_wait_tmp_cleanup
   fm_custom_check_snapshot_cleanup
+  # Drops the per-cycle meta index stamp, so a wake exit leaves no temp file.
+  fm_backend_meta_index_clear
   # A stop can land inside a marker or queue critical section, leaving locks
   # recorded against this very pid with no frame left to release them. Drop
   # ours outright - identity-aware no-ops for any lock not ours - so the
@@ -4147,6 +4325,10 @@ while :; do
   # alive. Supervision scripts warn when this goes stale with tasks in flight.
   watcher_beat_touch
 
+  # Snapshot the window->meta index once per cycle (bin/fm-backend.sh) so the
+  # many per-window lookups below stop rescanning every meta file each time.
+  fm_backend_meta_index_build "$STATE"
+
   # Opt-in fleet activity ledger (docs/fleet-ledger.md): pick up newly appended
   # status lines before this cycle can exit on a wake. Off costs one file test.
   [ ! -e "$CONFIG/fleet-ledger" ] || FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-fleet-ledger.sh" capture || true
@@ -4190,6 +4372,12 @@ while :; do
   }
   [ -z "$OPEN_DECISION_REMINDER" ] || wake "$OPEN_DECISION_REMINDER"
 
+  captain_hold_due_tick || {
+    echo 'watcher: captain-hold due check failed' >&2
+    exit 1
+  }
+  [ -z "$CAPTAIN_HOLD_DUE_REMINDER" ] || wake "$CAPTAIN_HOLD_DUE_REMINDER"
+
   # Endpoint liveness runs before queue observation: a positively dead or
   # missing secondmate endpoint is relaunched here on a bounded cadence, which
   # is also what unsticks that mate's foreign wake queue. The tick's single
@@ -4226,6 +4414,10 @@ while :; do
   # generic recovery reason, so give that owner first refusal.
   reconcile_overdue_pauses
   resurface_after_downtime
+
+  # Opt-in: a gate owed a human, read from the run's own state rather than from
+  # what the worker reported (parked_gate_tick).
+  parked_gate_tick
 
   # The existing poll loop also owns the bounded inactive-outcome cadence.
   # This is mechanical and silent unless a durable terminal-outcome obligation
